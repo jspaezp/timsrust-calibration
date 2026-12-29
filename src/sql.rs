@@ -56,9 +56,10 @@
 //! `0.0`/`0`, which would otherwise produce catastrophically wrong (but
 //! not obviously wrong) calibration output.
 //!
-//! By contrast the polynomial coefficient columns (`MzCalibration.C0..C1`,
+//! By contrast the polynomial coefficient columns (`MzCalibration.C0..C14`,
 //! `TimsCalibration.C0..C4`/`C6`/`C7`) *are* schema-nullable: whether a
-//! given model needs them depends on `ModelType`. A `NULL` there is
+//! given model needs them depends on `ModelType`. Files whose model does not
+//! use `C5..C14` leave those columns out of the table. A `NULL` there is
 //! expected/legal at the schema level and is represented as `Option<f64>`;
 //! [`crate::mz::CalibratedTof2MzConverter::try_from_calibration`] and
 //! [`crate::im::CalibratedScan2ImConverter::try_from_calibration`] turn a
@@ -78,14 +79,14 @@ use turso::core as turso_core;
 
 /// One row of the `MzCalibration` table (physical TOF->m/z model).
 ///
-/// Only the columns this crate's converters actually consume are kept; see
-/// the module docs for the columns dropped as unused (`T2`, `dC2`, `C2`,
-/// `C3`, `C4`).
+/// `T2` and `dC2` are dropped: no converter uses them.
+/// [`crate::mz::CalibratedTof2MzConverter`] documents what each coefficient
+/// means.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MzCalibration {
     /// `MzCalibration.Id` (primary key), referenced by `Frames.MzCalibration`.
     pub id: u32,
-    /// `MzCalibration.ModelType`; only `1` is supported by
+    /// `MzCalibration.ModelType`; `1` and `2` are supported by
     /// [`crate::mz::CalibratedTof2MzConverter`].
     pub model_type: u8,
     /// `MzCalibration.DigitizerTimebase`.
@@ -101,6 +102,29 @@ pub struct MzCalibration {
     pub c0: Option<f64>,
     /// `MzCalibration.C1`; schema-nullable (see module docs).
     pub c1: Option<f64>,
+    /// `MzCalibration.C2`; `None` when the file has no such term.
+    pub c2: Option<f64>,
+    /// `MzCalibration.C3`; `None` when the file has no such term.
+    pub c3: Option<f64>,
+    /// `MzCalibration.C4`; `None` when the file has no such term.
+    pub c4: Option<f64>,
+    /// `C5..C14`; `None` unless the file has all of them.
+    pub correction: Option<MzCorrection>,
+}
+
+/// The residual correction of m/z model 2: a polynomial in m/z, in m/z units.
+///
+/// For example, `mz_range: (400.0, 1500.0)` with coefficients
+/// `[1e-4, 2e-7, 0.0, ..]` moves a mass at m/z 1000 by 0.0003 and leaves one at
+/// m/z 200 as it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MzCorrection {
+    /// `C5` and `C6`, the m/z range the polynomial applies to.
+    pub mz_range: (f64, f64),
+    /// `C7`, the number of coefficients.
+    pub n_coefficients: f64,
+    /// `C8..C14`, lowest order first.
+    pub coefficients: [f64; 7],
 }
 
 /// One row of the `TimsCalibration` table (physical scan->1/K0 mobility model).
@@ -195,16 +219,18 @@ pub fn read_all(path: impl AsRef<Path>) -> Result<CalibrationTables, Calibration
     // raw `Query` string. Later prepares (`TimsCalibration`/`Frames`) stay
     // `Query`: their absence means corruption/partial data, not wrong type.
     let stmt = conn
-        .prepare(
-            "SELECT Id, ModelType, DigitizerTimebase, DigitizerDelay, T1, dC1, C0, C1 FROM MzCalibration",
-        )
+        .prepare("SELECT * FROM MzCalibration")
         .map_err(|e| CalibrationError::NotATdf(e.to_string()))?;
+    // By name: the number of coefficient columns varies between files.
+    let columns: Vec<String> = (0..stmt.num_columns())
+        .map(|i| stmt.get_column_name(i).into_owned())
+        .collect();
     let mut mz_err = None;
     drive_stmt(&io, stmt, |r| {
         if mz_err.is_some() {
             return;
         }
-        match read_mz_row(r) {
+        match read_mz_row(r, &columns) {
             Ok(row) => mz.push(row),
             Err(e) => mz_err = Some(e),
         }
@@ -380,19 +406,43 @@ fn required_int_at(
     int_at_opt(row, i).ok_or(CalibrationError::UnexpectedNull { table, column })
 }
 
-fn read_mz_row(r: &turso_core::Row) -> Result<MzCalibration, CalibrationError> {
-    // `Id` is an `INTEGER PRIMARY KEY` (sqlite rowid alias), which cannot be
-    // NULL, so it doesn't need the `required_*` NOT-NULL treatment.
-    let id = int_at_opt(r, 0).unwrap_or(0) as u32;
+fn read_mz_row(r: &turso_core::Row, columns: &[String]) -> Result<MzCalibration, CalibrationError> {
+    let index = |column: &str| columns.iter().position(|c| c.eq_ignore_ascii_case(column));
+    let nullable = |column: &str| index(column).and_then(|i| f64_at(r, i));
+    let required = |column: &'static str| {
+        nullable(column).ok_or(CalibrationError::UnexpectedNull {
+            table: "MzCalibration",
+            column,
+        })
+    };
     Ok(MzCalibration {
-        id,
-        model_type: required_int_at(r, 1, "MzCalibration", "ModelType")? as u8,
-        digitizer_timebase: required_f64_at(r, 2, "MzCalibration", "DigitizerTimebase")?,
-        digitizer_delay: required_f64_at(r, 3, "MzCalibration", "DigitizerDelay")?,
-        t1: required_f64_at(r, 4, "MzCalibration", "T1")?,
-        dc1: required_f64_at(r, 5, "MzCalibration", "dC1")?,
-        c0: f64_at(r, 6),
-        c1: f64_at(r, 7),
+        id: required("Id")? as u32,
+        model_type: required("ModelType")? as u8,
+        digitizer_timebase: required("DigitizerTimebase")?,
+        digitizer_delay: required("DigitizerDelay")?,
+        t1: required("T1")?,
+        dc1: required("dC1")?,
+        c0: nullable("C0"),
+        c1: nullable("C1"),
+        c2: nullable("C2"),
+        c3: nullable("C3"),
+        c4: nullable("C4"),
+        correction: read_mz_correction(nullable),
+    })
+}
+
+fn read_mz_correction(nullable: impl Fn(&str) -> Option<f64>) -> Option<MzCorrection> {
+    let mut coefficients = [0.0; 7];
+    for (coefficient, column) in coefficients
+        .iter_mut()
+        .zip(["C8", "C9", "C10", "C11", "C12", "C13", "C14"])
+    {
+        *coefficient = nullable(column)?;
+    }
+    Some(MzCorrection {
+        mz_range: (nullable("C5")?, nullable("C6")?),
+        n_coefficients: nullable("C7")?,
+        coefficients,
     })
 }
 

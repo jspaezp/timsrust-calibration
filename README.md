@@ -24,7 +24,7 @@ recalibration (e.g. lock-mass or MS1-based correction).
 
 ```toml
 [dependencies]
-timsrust-calibration = "0.2"
+timsrust-calibration = "0.3"
 ```
 
 Until it lands on crates.io, depend on it via git:
@@ -170,6 +170,9 @@ converters at runtime.)
 
 ## Notes & limitations
 
+- Supports m/z calibration models 1 and 2. A model or a coefficient the crate does
+  not know returns an error. For model 2, the residual polynomial is used only in
+  the m/z range stored with it.
 - Opens the `.tdf` strictly read-only: it never modifies your data files and
   works on read-only-mounted directories.
 - Applies the stored physical calibration only; no empirical/lock-mass
