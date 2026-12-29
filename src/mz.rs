@@ -32,39 +32,30 @@ use crate::{
 /// `C3` and `C4` repeat `C0` and `C2` there and are not used.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CalibratedTof2MzConverter {
+    digitizer_timebase: f64,
+    delay: f64,
+    model: MzModel,
+}
+
+/// The calibration models, one variant per `MzCalibration.ModelType`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MzModel {
+    /// `mz = x - offset`, with `offset` from `C4`.
+    One { flight: FlightTime, offset: f64 },
+    /// `mz = x - residual(x)`, with `residual` from `C5..C14`.
+    Two {
+        flight: FlightTime,
+        residual: MzCorrection,
+    },
+}
+
+/// `tof = c0 + sqrt(1e12 / c1) * sqrt(x) + c2 * x`, with `tof` in ns and `c1`
+/// corrected for the temperature.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FlightTime {
     c0: f64,
     c1: f64,
     c2: f64,
-    offset: MzOffset,
-    digitizer_timebase: f64,
-    delay: f64,
-}
-
-/// What is left to subtract from `x` to get m/z.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum MzOffset {
-    /// Model 1, `C4`.
-    Constant(f64),
-    /// Model 2.
-    Polynomial(MzCorrection),
-}
-
-impl MzOffset {
-    fn at(&self, x: f64) -> f64 {
-        match self {
-            Self::Constant(offset) => *offset,
-            Self::Polynomial(correction) => {
-                let (lo, hi) = correction.mz_range;
-                if !(lo..=hi).contains(&x) {
-                    return 0.0;
-                }
-                correction
-                    .coefficients
-                    .iter()
-                    .rfold(0.0, |sum, coefficient| sum * x + coefficient)
-            }
-        }
-    }
 }
 
 impl CalibratedTof2MzConverter {
@@ -79,26 +70,78 @@ impl CalibratedTof2MzConverter {
         cal: &MzCalibration,
         real_t1: f64,
     ) -> Result<Self, CalibrationError> {
-        let unsupported =
-            |column| CalibrationError::UnsupportedMzCoefficient { id: cal.id, column };
-        let offset = match cal.model_type {
-            1 => {
-                if cal.c3.is_some_and(|c3| c3 != 0.0) {
-                    return Err(unsupported("C3"));
-                }
-                MzOffset::Constant(cal.c4.unwrap_or(0.0))
+        Ok(Self {
+            digitizer_timebase: cal.digitizer_timebase,
+            delay: cal.digitizer_delay,
+            model: match cal.model_type {
+                1 => MzModel::one(cal, real_t1)?,
+                2 => MzModel::two(cal, real_t1)?,
+                other => return Err(CalibrationError::UnsupportedMzModel(other)),
+            },
+        })
+    }
+
+    fn convert_f64(&self, idx: f64) -> f64 {
+        self.model.mz(idx * self.digitizer_timebase + self.delay)
+    }
+
+    fn invert_f64(&self, mz: f64) -> f64 {
+        (self.model.tof(mz) - self.delay) / self.digitizer_timebase
+    }
+}
+
+impl MzModel {
+    fn one(cal: &MzCalibration, real_t1: f64) -> Result<Self, CalibrationError> {
+        if cal.c3.is_some_and(|c3| c3 != 0.0) {
+            return Err(CalibrationError::UnsupportedMzCoefficient {
+                id: cal.id,
+                column: "C3",
+            });
+        }
+        Ok(Self::One {
+            flight: FlightTime::new(cal, real_t1)?,
+            offset: cal.c4.unwrap_or(0.0),
+        })
+    }
+
+    fn two(cal: &MzCalibration, real_t1: f64) -> Result<Self, CalibrationError> {
+        let residual = cal
+            .correction
+            .ok_or(CalibrationError::MissingMzCoefficients(cal.id))?;
+        if residual.n_coefficients != residual.coefficients.len() as f64 {
+            return Err(CalibrationError::UnsupportedMzCoefficient {
+                id: cal.id,
+                column: "C7",
+            });
+        }
+        Ok(Self::Two {
+            flight: FlightTime::new(cal, real_t1)?,
+            residual,
+        })
+    }
+
+    fn mz(&self, tof: f64) -> f64 {
+        match self {
+            Self::One { flight, offset } => flight.x(tof) - offset,
+            Self::Two { flight, residual } => {
+                let x = flight.x(tof);
+                x - residual.at(x)
             }
-            2 => {
-                let correction = cal
-                    .correction
-                    .ok_or(CalibrationError::MissingMzCoefficients(cal.id))?;
-                if correction.n_coefficients != correction.coefficients.len() as f64 {
-                    return Err(unsupported("C7"));
-                }
-                MzOffset::Polynomial(correction)
-            }
-            other => return Err(CalibrationError::UnsupportedMzModel(other)),
-        };
+        }
+    }
+
+    fn tof(&self, mz: f64) -> f64 {
+        match self {
+            Self::One { flight, offset } => flight.tof(mz + offset),
+            // The residual varies by parts per million of a change in x, so it
+            // can be read at m/z instead of at x.
+            Self::Two { flight, residual } => flight.tof(mz + residual.at(mz)),
+        }
+    }
+}
+
+impl FlightTime {
+    fn new(cal: &MzCalibration, real_t1: f64) -> Result<Self, CalibrationError> {
         let (c0, c1) = match (cal.c0, cal.c1) {
             (Some(c0), Some(c1)) => (c0, c1),
             _ => return Err(CalibrationError::MissingMzCoefficients(cal.id)),
@@ -110,31 +153,35 @@ impl CalibratedTof2MzConverter {
             c0,
             c1: c1 * cf,
             c2: cal.c2.unwrap_or(0.0),
-            offset,
-            digitizer_timebase: cal.digitizer_timebase,
-            delay: cal.digitizer_delay,
         })
     }
 
-    fn convert_f64(&self, idx: f64) -> f64 {
-        let tof = (idx * self.digitizer_timebase) + self.delay;
+    fn x(&self, tof: f64) -> f64 {
         let inner = tof - self.c0;
         // The positive root of the quadratic in sqrt(x), as a factor on its
         // solution for C2 = 0. The factor is exactly 1 when C2 is 0.
         let bend = 4.0 * self.c2 * inner * self.c1 / 1e12;
         let root = 2.0 / (1.0 + (1.0 + bend).sqrt());
-        let x = (self.c1 * inner.powi(2)) / 1e12 * (root * root);
-        x - self.offset.at(x)
+        (self.c1 * inner.powi(2)) / 1e12 * (root * root)
     }
 
-    fn invert_f64(&self, mz: f64) -> f64 {
-        // The offset varies by parts per million of a change in x, so it can
-        // be read at m/z instead of at x.
-        let x = mz + self.offset.at(mz);
+    fn tof(&self, x: f64) -> f64 {
         // Capped, as an infinite m/z times a C2 of 0 is NaN.
         let linear = self.c2 * x.min(f64::MAX);
-        let tof = ((x * 1e12) / self.c1).sqrt() + self.c0 + linear;
-        (tof - self.delay) / self.digitizer_timebase
+        ((x * 1e12) / self.c1).sqrt() + self.c0 + linear
+    }
+}
+
+impl MzCorrection {
+    /// Zero outside of its range.
+    fn at(&self, x: f64) -> f64 {
+        let (lo, hi) = self.mz_range;
+        if !(lo..=hi).contains(&x) {
+            return 0.0;
+        }
+        self.coefficients
+            .iter()
+            .rfold(0.0, |sum, coefficient| sum * x + coefficient)
     }
 }
 
