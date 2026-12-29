@@ -24,7 +24,7 @@ recalibration (e.g. lock-mass or MS1-based correction).
 
 ```toml
 [dependencies]
-timsrust-calibration = "0.2"
+timsrust-calibration = "0.3"
 ```
 
 Until it lands on crates.io, depend on it via git:
@@ -34,8 +34,26 @@ Until it lands on crates.io, depend on it via git:
 timsrust-calibration = { git = "https://github.com/jspaezp/timsrust-calibration" }
 ```
 
-SQLite reads use the pure-Rust [`turso`](https://crates.io/crates/turso) engine
-(no C libsqlite).
+`RunCalibration::from_path` reads the file with the pure-Rust
+[`turso`](https://crates.io/crates/turso) engine (no C libsqlite). If your
+project already has a SQLite library, leave turso out and use that one:
+
+```toml
+[dependencies]
+timsrust-calibration = { version = "0.3", default-features = false }
+```
+
+```rust
+// `tdf` is a `rusqlite::Connection`, opened read-only
+let cal = RunCalibration::from_query(|sql, on_row| {
+    let mut statement = tdf.prepare(sql)?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        on_row(&|column| row.get(column).ok());
+    }
+    Ok::<_, rusqlite::Error>(())
+})?;
+```
 
 ## Compatibility
 
@@ -160,7 +178,8 @@ converters at runtime.)
 
 | Item | Purpose |
 |------|---------|
-| `RunCalibration::from_path(path)` | Read the calibration from an `analysis.tdf`. |
+| `RunCalibration::from_path(path)` | Read the calibration from an `analysis.tdf` (feature `turso`, on by default). |
+| `RunCalibration::from_query(query)` | Read it through any SQLite library. |
 | `.mz_converter(frame_id)` / `.mz_converter_median()` | TOF→m/z converter (`Converter<TofIndex, Mz>` + inverse). |
 | `.im_converter(frame_id)` / `.im_converter_median()` | scan→ion-mobility converter (`Converter<ScanIndex, Im>` + inverse). |
 | `.t1_spread()` | Temperature range across the run. |
@@ -170,6 +189,9 @@ converters at runtime.)
 
 ## Notes & limitations
 
+- Supports m/z calibration models 1 and 2. A model or a coefficient the crate does
+  not know returns an error. For model 2, the residual polynomial is used only in
+  the m/z range stored with it.
 - Opens the `.tdf` strictly read-only: it never modifies your data files and
   works on read-only-mounted directories.
 - Applies the stored physical calibration only; no empirical/lock-mass

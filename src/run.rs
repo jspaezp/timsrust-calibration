@@ -2,12 +2,13 @@
 //! calibration tables and hands out per-frame/run-median converters.
 
 use std::collections::HashMap;
+#[cfg(feature = "turso")]
 use std::path::{Path, PathBuf};
 
 use crate::{
     im::CalibratedScan2ImConverter,
     mz::CalibratedTof2MzConverter,
-    sql::{read_all, CalibrationTables, FrameCal, MzCalibration, TimsCalibration},
+    sql::{read_tables, CalibrationTables, FrameCal, MzCalibration, Row, TimsCalibration},
     CalibrationError,
 };
 
@@ -15,7 +16,8 @@ use crate::{
 /// `MzCalibration`, `TimsCalibration`, and `Frames` tables of its
 /// `analysis.tdf`.
 ///
-/// Construct with [`RunCalibration::from_path`], then obtain per-frame or
+/// Construct with `RunCalibration::from_path` or
+/// [`RunCalibration::from_query`], then obtain per-frame or
 /// run-median converters via `mz_converter`/`im_converter` and their
 /// `_median` counterparts.
 #[derive(Debug)]
@@ -45,8 +47,8 @@ impl RunCalibration {
     /// `analysis.tdf` (no double-appending), otherwise `analysis.tdf` is
     /// joined onto it as a `.d` directory.
     ///
-    /// The file is opened strictly read-only; see [`crate::sql`] module
-    /// docs for why this never creates a `-wal`/`-shm` sidecar next to it.
+    /// The file is opened strictly read-only, which never creates a
+    /// `-wal`/`-shm` sidecar next to it.
     ///
     /// # Limitation: no acquisition-format auto-detection
     ///
@@ -59,17 +61,59 @@ impl RunCalibration {
     /// `file_type()` made public upstream.
     ///
     /// # Errors
-    /// Propagates [`read_all`](crate::sql::read_all)'s errors, notably
+    /// Propagates [`crate::sql::read_all`]'s errors, notably
     /// [`CalibrationError::FileNotFound`] (no `analysis.tdf` at the resolved
     /// path) and [`CalibrationError::NotATdf`] (opened sqlite lacks
     /// `MzCalibration`).
+    #[cfg(feature = "turso")]
     pub fn from_path(path: impl AsRef<str>) -> Result<Self, CalibrationError> {
         let tdf = resolve_tdf_path(path.as_ref());
+        Ok(Self::from_tables(crate::sql::read_all(tdf)?))
+    }
+
+    /// Read the calibration tables through a SQLite library of your choice.
+    ///
+    /// `query` runs a statement and hands each row of its result to the
+    /// callback. With `rusqlite`, for example:
+    ///
+    /// ```no_run
+    /// use rusqlite::{Connection, OpenFlags};
+    /// use timsrust_calibration::RunCalibration;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// // `immutable` keeps SQLite from writing anything next to the file.
+    /// let tdf = Connection::open_with_flags(
+    ///     "file:/data/run.d/analysis.tdf?immutable=1",
+    ///     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    /// )?;
+    /// let calibration = RunCalibration::from_query(|sql, on_row| {
+    ///     let mut statement = tdf.prepare(sql)?;
+    ///     let mut rows = statement.query([])?;
+    ///     while let Some(row) = rows.next()? {
+    ///         on_row(&|column| row.get(column).ok());
+    ///     }
+    ///     Ok::<_, rusqlite::Error>(())
+    /// })?;
+    /// let mz_converter = calibration.mz_converter_median()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// See [`read_tables`].
+    pub fn from_query<E: std::fmt::Display>(
+        query: impl FnMut(&str, &mut dyn FnMut(&Row)) -> Result<(), E>,
+    ) -> Result<Self, CalibrationError> {
+        Ok(Self::from_tables(read_tables(query)?))
+    }
+
+    /// `tables` has at least one frame, which [`read_tables`] checks.
+    fn from_tables(tables: CalibrationTables) -> Self {
         let CalibrationTables {
             mz: mz_cals,
             tims: tims_cals,
             frames,
-        } = read_all(tdf)?;
+        } = tables;
         let frame_by_id = frames
             .iter()
             .enumerate()
@@ -80,13 +124,13 @@ impl RunCalibration {
         // NB: for an even-length `t1s` this is the upper-middle element
         // (`t1s[len/2]`), not the usual average-of-two-middles median.
         let median_t1 = t1s[t1s.len() / 2];
-        Ok(Self {
+        Self {
             mz_cals,
             tims_cals,
             frames,
             frame_by_id,
             median_t1,
-        })
+        }
     }
 
     fn mz_cal_by_id(&self, id: u32) -> Result<&MzCalibration, CalibrationError> {
@@ -140,7 +184,7 @@ impl RunCalibration {
         let cal_id = self
             .frames
             .first()
-            .expect("RunCalibration is only constructed via from_path, which errors (NoFrames) on empty frames")
+            .expect("read_tables errors (NoFrames) on empty frames")
             .mz_cal_id;
         let cal = self.mz_cal_by_id(cal_id)?;
         CalibratedTof2MzConverter::try_from_calibration(cal, self.median_t1)
@@ -170,7 +214,7 @@ impl RunCalibration {
         let cal_id = self
             .frames
             .first()
-            .expect("RunCalibration is only constructed via from_path, which errors (NoFrames) on empty frames")
+            .expect("read_tables errors (NoFrames) on empty frames")
             .tims_cal_id;
         let cal = self.tims_cal_by_id(cal_id)?;
         CalibratedScan2ImConverter::try_from_calibration(cal)
@@ -194,6 +238,7 @@ impl RunCalibration {
 /// it already names an existing file or ends in `analysis.tdf` (avoiding a
 /// double-append when already given the file), otherwise treats it as a
 /// `.d` run directory and joins `analysis.tdf` onto it.
+#[cfg(feature = "turso")]
 fn resolve_tdf_path(s: &str) -> PathBuf {
     let s = s.strip_prefix("file://").unwrap_or(s);
     let p = Path::new(s);
@@ -204,7 +249,7 @@ fn resolve_tdf_path(s: &str) -> PathBuf {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "turso"))]
 mod test {
     use super::*;
 

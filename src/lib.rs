@@ -11,7 +11,9 @@
 //! opposed to any downstream recalibration (e.g. lock-mass/MS1-based
 //! recalibration) that might be layered on top elsewhere.
 //!
-//! The entry point is [`RunCalibration::from_path`].
+//! The entry points are `RunCalibration::from_path`, which reads the file with
+//! the `turso` engine (feature `turso`, on by default), and
+//! [`RunCalibration::from_query`], which reads it through any SQLite library.
 
 #![warn(missing_docs)]
 
@@ -19,6 +21,8 @@ pub mod im;
 pub mod mz;
 pub mod run;
 pub mod sql;
+#[cfg(feature = "turso")]
+mod turso_reader;
 
 pub use im::CalibratedScan2ImConverter;
 pub use mz::CalibratedTof2MzConverter;
@@ -52,20 +56,29 @@ pub enum CalibrationError {
     /// The `Frames` table has no rows.
     #[error("no frames")]
     NoFrames,
-    /// The requested `MzCalibration` row's `ModelType` isn't the one this
-    /// crate implements (only `1` is supported).
+    /// The requested `MzCalibration` row's `ModelType` isn't one this crate
+    /// implements (`1` and `2` are supported).
     #[error("unsupported MzCalibration model_type {0}")]
     UnsupportedMzModel(u8),
+    /// A coefficient of the requested `MzCalibration` row has a value whose
+    /// effect on m/z this crate does not know.
+    #[error("unsupported value of {column} in MzCalibration {id}")]
+    UnsupportedMzCoefficient {
+        /// `MzCalibration.Id`.
+        id: u32,
+        /// The column with the unsupported value, e.g. `"C3"`.
+        column: &'static str,
+    },
     /// The requested `TimsCalibration` row's `ModelType` isn't the one this
     /// crate implements (only `2` is supported).
     #[error("unsupported TimsCalibration model_type {0}")]
     UnsupportedImModel(u8),
-    /// A model-required polynomial coefficient (`C0`..`C4`/`C6`/`C7`) was
+    /// A model-required polynomial coefficient (`C0`..`C14`) was
     /// `NULL`. These columns are schema-nullable (whether they're needed
     /// depends on `ModelType`); this error means the *requested* model
     /// needs one that's absent. Contrast with [`Self::UnexpectedNull`],
     /// which is for columns the schema declares `NOT NULL`.
-    #[error("MzCalibration {0} missing c0/c1 coefficients")]
+    #[error("MzCalibration {0} missing coefficients")]
     MissingMzCoefficients(u32),
     /// See [`Self::MissingMzCoefficients`]; the `TimsCalibration` analogue.
     #[error("TimsCalibration {0} missing coefficients")]

@@ -1,3 +1,5 @@
+#![cfg(feature = "turso")]
+
 use timsrust_calibration::sql::read_all;
 
 fn test_tdf() -> Option<String> {
@@ -17,7 +19,7 @@ fn reads_calibration_tables_and_frames() {
     let tims = &tables.tims;
     let frames = &tables.frames;
     assert!(!mz.is_empty(), "no MzCalibration");
-    assert_eq!(mz[0].model_type, 1);
+    assert!([1, 2].contains(&mz[0].model_type));
     assert!(mz[0].c0.is_some() && mz[0].c1.is_some());
     assert!(!frames.is_empty(), "no frames");
     assert!(frames.iter().all(|f| f.t1 > 0.0));
