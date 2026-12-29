@@ -1,3 +1,5 @@
+#![cfg(feature = "turso")]
+
 use timsrust_calibration::sql::read_all;
 
 fn test_tdf() -> Option<String> {

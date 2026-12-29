@@ -11,7 +11,9 @@
 //! opposed to any downstream recalibration (e.g. lock-mass/MS1-based
 //! recalibration) that might be layered on top elsewhere.
 //!
-//! The entry point is [`RunCalibration::from_path`].
+//! The entry points are `RunCalibration::from_path`, which reads the file with
+//! the `turso` engine (feature `turso`, on by default), and
+//! [`RunCalibration::from_query`], which reads it through any SQLite library.
 
 #![warn(missing_docs)]
 
@@ -19,6 +21,8 @@ pub mod im;
 pub mod mz;
 pub mod run;
 pub mod sql;
+#[cfg(feature = "turso")]
+mod turso_reader;
 
 pub use im::CalibratedScan2ImConverter;
 pub use mz::CalibratedTof2MzConverter;

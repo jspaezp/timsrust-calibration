@@ -1,3 +1,5 @@
+#![cfg(feature = "turso")]
+
 use timsrust_calibration::RunCalibration;
 use timsrust_core::{Converter, TofIndex};
 
